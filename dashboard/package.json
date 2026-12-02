@@ -1,0 +1,25 @@
+{
+  "name": "idempotent-event-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start --hostname 0.0.0.0",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "^1.86.0",
+    "next": "^16.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^22.15.30",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.2.2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,3 +1,6 @@
 .env
 /bin/
 /coverage.out
+/dashboard/node_modules/
+/dashboard/.next/
+/dashboard/tsconfig.tsbuildinfo

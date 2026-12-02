@@ -16,6 +16,10 @@ type Config struct {
 	KafkaBrokers        []string
 	KafkaTopic          string
 	WebhookSecret       string
+	DemoAdminToken      string
+	DashboardOrigin     string
+	PrometheusURL       string
+	WebhookIngestURL    string
 	ConsumerGroup       string
 	WorkerID            string
 	ChaosDelay          time.Duration
@@ -37,6 +41,10 @@ func LoadConfig() Config {
 		KafkaBrokers:        splitCSV(env("KAFKA_BROKERS", "localhost:9092")),
 		KafkaTopic:          env("KAFKA_TOPIC", "payment-webhooks"),
 		WebhookSecret:       os.Getenv("WEBHOOK_SECRET"),
+		DemoAdminToken:      os.Getenv("DEMO_ADMIN_TOKEN"),
+		DashboardOrigin:     env("DASHBOARD_ORIGIN", "http://localhost:3001"),
+		PrometheusURL:       env("PROMETHEUS_URL", "http://localhost:9090"),
+		WebhookIngestURL:    env("WEBHOOK_INGEST_URL", "http://127.0.0.1:8080/webhooks/payment"),
 		ConsumerGroup:       env("CONSUMER_GROUP", "payment-workers"),
 		WorkerID:            env("WORKER_ID", "worker-local"),
 		ChaosDelay:          time.Duration(delayMS) * time.Millisecond,

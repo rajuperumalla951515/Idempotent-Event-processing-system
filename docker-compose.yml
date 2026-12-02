@@ -101,6 +101,10 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-events}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-events}?sslmode=disable
       REDIS_ADDR: redis:6379
       KAFKA_BROKERS: kafka:9092
+      DEMO_ADMIN_TOKEN: ${DEMO_ADMIN_TOKEN:?Set DEMO_ADMIN_TOKEN in .env}
+      DASHBOARD_ORIGIN: ${DASHBOARD_ORIGIN:-http://localhost:3001}
+      PROMETHEUS_URL: http://prometheus:9090
+      WEBHOOK_INGEST_URL: http://127.0.0.1:8080/webhooks/payment
     ports:
       - "8080:8080"
     depends_on:
@@ -134,6 +138,18 @@ services:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
+
+  dashboard:
+    build:
+      context: ./dashboard
+    environment:
+      API_BASE_URL: http://api:8080
+      DEMO_ADMIN_TOKEN: ${DEMO_ADMIN_TOKEN:?Set DEMO_ADMIN_TOKEN in .env}
+      NODE_ENV: production
+    ports:
+      - "3001:3000"
+    depends_on:
+      - api
 
 volumes:
   postgres-data:

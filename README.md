@@ -1,6 +1,6 @@
 # Idempotent Event Processing System
 
-A Go 1.22 payment-webhook pipeline using Gin, Kafka, Redis, and PostgreSQL. Kafka provides at-least-once delivery; a Redis lease suppresses ordinary duplicates, while PostgreSQL uniqueness and a single transaction protect the business effect if Redis is unavailable or a worker retries.
+A Go 1.22 payment-webhook pipeline using Gin, Kafka, Redis, and PostgreSQL, with a Next.js operations dashboard. Kafka provides at-least-once delivery; a Redis lease suppresses ordinary duplicates, while PostgreSQL uniqueness and a single transaction protect the business effect if Redis is unavailable or a worker retries.
 
 ## Architecture
 
@@ -26,6 +26,10 @@ Payment provider
         processed_events + orders + outbox_events
                   |
              Kafka offset commit
+
+ Dashboard :3001 -- authenticated admin API --> Gin API
+       |                                         |
+       +-- database inspector / simulator --------+-- Prometheus metrics
 ```
 
 ```text
@@ -57,11 +61,25 @@ Prerequisites: Docker Compose, Go 1.22+, and optionally [k6](https://k6.io/) for
 
 ```powershell
 Copy-Item .env.example .env
-# Replace WEBHOOK_SECRET and POSTGRES_PASSWORD in .env; use URL-safe password characters.
-docker compose up --build
+# Replace WEBHOOK_SECRET, DEMO_ADMIN_TOKEN, and POSTGRES_PASSWORD in .env.
+# Use URL-safe password characters for POSTGRES_PASSWORD.
+docker compose up --build -d
 ```
 
-The local compose file starts PostgreSQL, Redis, a single-node Kafka KRaft broker, an initializer that creates the topic before clients join, the API, one worker, Prometheus, and Grafana. PostgreSQL initializes from `db/init.sql` on the first startup. API endpoint: `http://localhost:8080`; API metrics: `http://localhost:8080/metrics`; worker metrics are scraped internally at `http://worker:8081/metrics`; Prometheus: `http://localhost:9090`; Grafana: `http://localhost:3000`.
+The local compose file starts PostgreSQL, Redis, a single-node Kafka KRaft broker, an initializer that creates the topic before clients join, the API, one worker, Prometheus, Grafana, and the dashboard. PostgreSQL initializes from `db/init.sql` on the first startup. Open the dashboard at `http://localhost:3001`; API endpoint: `http://localhost:8080`; API metrics: `http://localhost:8080/metrics`; worker metrics are scraped internally at `http://worker:8081/metrics`; Prometheus: `http://localhost:9090`; Grafana: `http://localhost:3000`.
+
+Generate a local admin token with PowerShell and copy it into `.env` as `DEMO_ADMIN_TOKEN` before starting Compose:
+
+```powershell
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+$rng.GetBytes($bytes)
+[Convert]::ToBase64String($bytes)
+```
+
+The admin endpoints (`/api/state`, `/api/demo/trigger`, `/api/demo/redis-toggle`, and `/api/metrics-summary`) require `X-Admin-Token`. The dashboard proxies these requests server-side, so the token is not sent to browser JavaScript. CORS is restricted to `DASHBOARD_ORIGIN`; it is not used as authentication.
+
+The dashboard refreshes its database and metrics panels every 1.5 seconds. Prometheus scrapes service metrics every 5 seconds, so KPI changes can lag slightly. Its scenario controls send a clean payment, 50 concurrent copies of one event, a payload drift reusing the latest demo event ID, or a deliberately invalid signature. Payload drift is accepted by the HTTP ingress and detected asynchronously by the worker. The Redis switch stores a shared simulation flag in Redis; workers skip lock acquisition while it is active and exercise the PostgreSQL fallback without stopping the Redis container.
 
 To run additional workers in the same consumer group:
 
@@ -111,7 +129,9 @@ go run ./cmd/verify-order
 
 ## Redis outage and chaos demos
 
-The integration test above exercises the fallback path without disrupting Redis for other services. For a live outage demo, stop Redis and send a burst with unique IDs; restore Redis after processing:
+The integration test above exercises the fallback path without disrupting Redis for other services. For a live dashboard demo, open `http://localhost:3001` and enable **Simulate Redis outage**. Trigger a duplicate burst and observe the fallback counter and database rows; disable the switch to restore normal Redis locking. The simulation flag is shared by worker replicas and does not stop or disconnect Redis itself.
+
+To demonstrate a real Redis outage instead, you can stop Redis and send a burst with unique IDs; restore Redis after processing:
 
 ```powershell
 docker compose stop redis

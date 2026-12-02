@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/segmentio/kafka-go"
@@ -17,25 +19,93 @@ import (
 )
 
 type Server struct {
-	secret   string
-	writer   *kafka.Writer
-	metrics  *shared.Metrics
-	registry prometheus.Gatherer
-	logger   *slog.Logger
+	secret           string
+	writer           *kafka.Writer
+	metrics          *shared.Metrics
+	registry         prometheus.Gatherer
+	logger           *slog.Logger
+	adminToken       string
+	dashboardOrigin  string
+	prometheusURL    string
+	webhookIngestURL string
+	database         *pgxpool.Pool
+	idempotency      *shared.IdempotencyManager
+	httpClient       *http.Client
 }
 
-func NewServer(secret string, writer *kafka.Writer, metrics *shared.Metrics,
-	registry prometheus.Gatherer, logger *slog.Logger) *Server {
-	return &Server{secret: secret, writer: writer, metrics: metrics, registry: registry, logger: logger}
+type ServerOptions struct {
+	Secret           string
+	Writer           *kafka.Writer
+	Metrics          *shared.Metrics
+	Registry         prometheus.Gatherer
+	Logger           *slog.Logger
+	AdminToken       string
+	DashboardOrigin  string
+	PrometheusURL    string
+	WebhookIngestURL string
+	Database         *pgxpool.Pool
+	Idempotency      *shared.IdempotencyManager
+}
+
+func NewServer(options ServerOptions) *Server {
+	return &Server{
+		secret: options.Secret, writer: options.Writer, metrics: options.Metrics,
+		registry: options.Registry, logger: options.Logger,
+		adminToken: options.AdminToken, dashboardOrigin: options.DashboardOrigin,
+		prometheusURL: options.PrometheusURL, webhookIngestURL: options.WebhookIngestURL,
+		database: options.Database, idempotency: options.Idempotency,
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+	}
 }
 
 func (s *Server) Handler() http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
-	router.Use(gin.Recovery())
+	router.Use(gin.Recovery(), s.cors())
 	router.GET("/metrics", gin.WrapH(promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})))
 	router.POST("/webhooks/payment", s.ingest)
+	router.GET("/api/state", s.adminRequired(), s.state)
+	router.POST("/api/demo/trigger", s.adminRequired(), s.triggerDemo)
+	router.POST("/api/demo/redis-toggle", s.adminRequired(), s.toggleRedisOutage)
+	router.GET("/api/metrics-summary", s.adminRequired(), s.metricsSummary)
 	return router
+}
+
+func (s *Server) cors() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		origin := c.GetHeader("Origin")
+		if origin != "" && origin != s.dashboardOrigin {
+			if c.Request.Method == http.MethodOptions {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+			c.Next()
+			return
+		}
+		if origin != "" {
+			c.Header("Access-Control-Allow-Origin", s.dashboardOrigin)
+			c.Header("Vary", "Origin")
+			c.Header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			c.Header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Token")
+		}
+		if c.Request.Method == http.MethodOptions {
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+		c.Next()
+	}
+}
+
+func (s *Server) adminRequired() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		provided := c.GetHeader("X-Admin-Token")
+		if s.adminToken == "" || len(provided) != len(s.adminToken) ||
+			subtle.ConstantTimeCompare([]byte(provided), []byte(s.adminToken)) != 1 {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		c.Next()
+	}
 }
 
 func (s *Server) ingest(c *gin.Context) {

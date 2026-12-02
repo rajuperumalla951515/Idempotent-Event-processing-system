@@ -18,10 +18,23 @@ import (
 func main() {
 	config := shared.LoadConfig()
 	logger := shared.NewLogger("api")
-	if config.WebhookSecret == "" {
-		logger.Error("WEBHOOK_SECRET must be configured", "event_id", "", "worker_id", "api", "fencing_token", int64(0))
+	if config.WebhookSecret == "" || config.DemoAdminToken == "" || config.DatabaseURL == "" {
+		logger.Error("WEBHOOK_SECRET, DEMO_ADMIN_TOKEN, and DATABASE_URL must be configured",
+			"event_id", "", "worker_id", "api", "fencing_token", int64(0))
 		os.Exit(1)
 	}
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pool, err := shared.OpenPostgres(startupCtx, config.DatabaseURL)
+	startupCancel()
+	if err != nil {
+		logger.Error("database connection failed", "event_id", "", "worker_id", "api",
+			"fencing_token", int64(0), "error", err.Error())
+		os.Exit(1)
+	}
+	defer pool.Close()
+	idempotency := shared.NewIdempotencyManager(config.RedisAddr, config.RedisPassword, config.RedisTimeout)
+	defer idempotency.Close()
+
 	metrics, registry := api.NewMetrics()
 	writer := &kafka.Writer{
 		Addr:         kafka.TCP(config.KafkaBrokers...),
@@ -31,10 +44,16 @@ func main() {
 		Async:        false,
 	}
 	defer writer.Close()
+	handler := api.NewServer(api.ServerOptions{
+		Secret: config.WebhookSecret, Writer: writer, Metrics: metrics, Registry: registry,
+		Logger: logger, AdminToken: config.DemoAdminToken, DashboardOrigin: config.DashboardOrigin,
+		PrometheusURL: config.PrometheusURL, WebhookIngestURL: config.WebhookIngestURL,
+		Database: pool, Idempotency: idempotency,
+	}).Handler()
 
 	server := &http.Server{
 		Addr:              config.HTTPAddr,
-		Handler:           api.NewServer(config.WebhookSecret, writer, metrics, registry, logger).Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {

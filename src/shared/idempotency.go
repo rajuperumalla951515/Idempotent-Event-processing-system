@@ -34,6 +34,8 @@ type IdempotencyManager struct {
 	openUntil time.Time
 }
 
+var ErrSimulatedRedisOutage = errors.New("redis outage is simulated")
+
 const completeScript = `
 local value = redis.call("GET", KEYS[1])
 if not value then return 0 end
@@ -64,6 +66,14 @@ func (m *IdempotencyManager) Acquire(ctx context.Context, eventID, payloadHash s
 	}
 	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
+	simulatedOutage, err := m.readSimulatedOutage(opCtx)
+	if err != nil {
+		m.recordFailure()
+		return LockResult{}, fmt.Errorf("read simulated redis outage state: %w", err)
+	}
+	if simulatedOutage {
+		return LockResult{}, ErrSimulatedRedisOutage
+	}
 	token, err := m.client.Incr(opCtx, "idem:fencing_token").Result()
 	if err != nil {
 		m.recordFailure()
@@ -139,6 +149,52 @@ func (m *IdempotencyManager) Complete(ctx context.Context, eventID string, token
 	}
 	m.recordSuccess()
 	return result == 1, nil
+}
+
+func (m *IdempotencyManager) SimulatedOutage(ctx context.Context) (bool, error) {
+	if err := m.allowRedis(); err != nil {
+		return false, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	simulatedOutage, err := m.readSimulatedOutage(opCtx)
+	if err != nil {
+		m.recordFailure()
+		return false, fmt.Errorf("read simulated redis outage state: %w", err)
+	}
+	m.recordSuccess()
+	return simulatedOutage, nil
+}
+
+func (m *IdempotencyManager) SetSimulatedOutage(ctx context.Context, simulatedOutage bool) error {
+	if err := m.allowRedis(); err != nil {
+		return err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	var err error
+	if simulatedOutage {
+		err = m.client.Set(opCtx, "idem:simulate_outage", "1", 0).Err()
+	} else {
+		err = m.client.Del(opCtx, "idem:simulate_outage").Err()
+	}
+	if err != nil {
+		m.recordFailure()
+		return fmt.Errorf("set simulated redis outage state: %w", err)
+	}
+	m.recordSuccess()
+	return nil
+}
+
+func (m *IdempotencyManager) readSimulatedOutage(ctx context.Context) (bool, error) {
+	value, err := m.client.Get(ctx, "idem:simulate_outage").Result()
+	if errors.Is(err, redis.Nil) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == "1", nil
 }
 
 func (m *IdempotencyManager) allowRedis() error {

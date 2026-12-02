@@ -1,6 +1,6 @@
 # Idempotent Event Processing System
 
-A Go 1.22 payment-webhook pipeline using Gin, Kafka, Redis, and PostgreSQL, with a Next.js operations dashboard. Kafka provides at-least-once delivery; a Redis lease suppresses ordinary duplicates, while PostgreSQL uniqueness and a single transaction protect the business effect if Redis is unavailable or a worker retries.
+A Go 1.22 payment-webhook pipeline using Gin, Kafka, Redis, and PostgreSQL, with a React 18 + TypeScript + Vite operations console. Kafka provides at-least-once delivery; a Redis lease suppresses ordinary duplicates, while PostgreSQL uniqueness and a single transaction protect the business effect if Redis is unavailable or a worker retries.
 
 ## Architecture
 
@@ -79,7 +79,11 @@ $rng.GetBytes($bytes)
 
 The admin endpoints (`/api/state`, `/api/demo/trigger`, `/api/demo/redis-toggle`, and `/api/metrics-summary`) require `X-Admin-Token`. The dashboard proxies these requests server-side, so the token is not sent to browser JavaScript. CORS is restricted to `DASHBOARD_ORIGIN`; it is not used as authentication.
 
-The dashboard refreshes its database and metrics panels every 1.5 seconds. Prometheus scrapes service metrics every 5 seconds, so KPI changes can lag slightly. Its scenario controls send a clean payment, 50 concurrent copies of one event, a payload drift reusing the latest demo event ID, or a deliberately invalid signature. Payload drift is accepted by the HTTP ingress and detected asynchronously by the worker. The Redis switch stores a shared simulation flag in Redis; workers skip lock acquisition while it is active and exercise the PostgreSQL fallback without stopping the Redis container.
+The dashboard is a fixed-frame developer console built with React 18, TypeScript, Vite, Tailwind CSS, and Lucide. Its Nginx container serves the static frontend on `http://localhost:3001` and proxies authenticated console API requests to the Go API; `DEMO_ADMIN_TOKEN` stays server-side and is never exposed to browser code. KPI and table data refresh every two seconds by default. Prometheus scrapes service metrics every 5 seconds, so KPI changes can lag slightly.
+
+The console provides an event stream, orders ledger, transactional outbox, Redis lock inspector, mismatch view, and webhook workbench. The workbench can send a signed payment, fire 50 concurrent copies of one event, reuse an event ID with a changed amount, submit a deliberately invalid HMAC, and toggle the shared Redis outage simulation. Payload drift is accepted by HTTP ingress and detected asynchronously by the worker. The Redis simulation stores a shared flag; workers skip lock acquisition while it is active and exercise PostgreSQL fallback without stopping the Redis container.
+
+The authenticated console API is available through the dashboard proxy at `/api/console/overview`, `/api/console/events`, `/api/console/orders`, `/api/console/outbox`, `/api/console/redis-locks`, `/api/console/workbench/preview`, `/api/console/workbench/fire`, and `/api/console/chaos/redis`. Requests made directly to the Go API require the `X-Admin-Token` header.
 
 To run additional workers in the same consumer group:
 

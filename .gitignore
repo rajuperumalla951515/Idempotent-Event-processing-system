@@ -2,5 +2,6 @@
 /bin/
 /coverage.out
 /dashboard/node_modules/
+/dashboard/dist/
 /dashboard/.next/
 /dashboard/tsconfig.tsbuildinfo

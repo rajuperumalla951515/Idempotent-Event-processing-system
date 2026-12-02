@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,22 @@ const (
 type LockResult struct {
 	Status LockStatus
 	Token  int64
+}
+
+type RedisHealth struct {
+	Available       bool
+	CircuitOpen     bool
+	SimulatedOutage bool
+	Latency         time.Duration
+	FencingToken    int64
+}
+
+type RedisLock struct {
+	EventID      string
+	Status       string
+	PayloadHash  string
+	FencingToken int64
+	TTL          time.Duration
 }
 
 type IdempotencyManager struct {
@@ -195,6 +212,130 @@ func (m *IdempotencyManager) readSimulatedOutage(ctx context.Context) (bool, err
 		return false, err
 	}
 	return value == "1", nil
+}
+
+func (m *IdempotencyManager) Health(ctx context.Context) (RedisHealth, error) {
+	state := RedisHealth{CircuitOpen: m.circuitOpen()}
+	if state.CircuitOpen {
+		return state, nil
+	}
+	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	started := time.Now()
+	if err := m.client.Ping(opCtx).Err(); err != nil {
+		m.recordFailure()
+		return state, fmt.Errorf("ping redis: %w", err)
+	}
+	simulatedOutage, err := m.readSimulatedOutage(opCtx)
+	if err != nil {
+		m.recordFailure()
+		return state, fmt.Errorf("read simulated redis outage state: %w", err)
+	}
+	token, err := m.client.Get(opCtx, "idem:fencing_token").Int64()
+	if errors.Is(err, redis.Nil) {
+		token = 0
+	} else if err != nil {
+		m.recordFailure()
+		return state, fmt.Errorf("read redis fencing token: %w", err)
+	}
+	m.recordSuccess()
+	state.Available = true
+	state.SimulatedOutage = simulatedOutage
+	state.CircuitOpen = simulatedOutage
+	state.Latency = time.Since(started)
+	state.FencingToken = token
+	return state, nil
+}
+
+func (m *IdempotencyManager) Locks(ctx context.Context, limit int) ([]RedisLock, bool, error) {
+	if limit <= 0 {
+		return nil, m.circuitOpen(), nil
+	}
+	if m.circuitOpen() {
+		return []RedisLock{}, true, nil
+	}
+	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	simulatedOutage, err := m.readSimulatedOutage(opCtx)
+	if err != nil {
+		m.recordFailure()
+		return nil, false, fmt.Errorf("read simulated redis outage state: %w", err)
+	}
+	if simulatedOutage {
+		return []RedisLock{}, true, nil
+	}
+
+	keys := make([]string, 0, limit)
+	var cursor uint64
+	for len(keys) < limit {
+		page, nextCursor, err := m.client.Scan(opCtx, cursor, "idem:event:*", int64(limit)).Result()
+		if err != nil {
+			m.recordFailure()
+			return nil, false, fmt.Errorf("scan redis idempotency locks: %w", err)
+		}
+		remaining := limit - len(keys)
+		if len(page) > remaining {
+			page = page[:remaining]
+		}
+		keys = append(keys, page...)
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+
+	locks := make([]RedisLock, 0, len(keys))
+	if len(keys) == 0 {
+		m.recordSuccess()
+		return locks, false, nil
+	}
+	pipe := m.client.Pipeline()
+	values := make([]*redis.StringCmd, len(keys))
+	ttls := make([]*redis.DurationCmd, len(keys))
+	for i, key := range keys {
+		values[i] = pipe.Get(opCtx, key)
+		ttls[i] = pipe.PTTL(opCtx, key)
+	}
+	if _, err := pipe.Exec(opCtx); err != nil && !errors.Is(err, redis.Nil) {
+		m.recordFailure()
+		return nil, false, fmt.Errorf("read redis idempotency locks: %w", err)
+	}
+	for i, value := range values {
+		raw, err := value.Bytes()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil {
+			m.recordFailure()
+			return nil, false, fmt.Errorf("decode redis idempotency lock: %w", err)
+		}
+		var record struct {
+			Status string `json:"status"`
+			Hash   string `json:"hash"`
+			Token  string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			m.recordFailure()
+			return nil, false, fmt.Errorf("decode redis idempotency lock state: %w", err)
+		}
+		token, err := strconv.ParseInt(record.Token, 10, 64)
+		if err != nil {
+			m.recordFailure()
+			return nil, false, fmt.Errorf("parse redis idempotency fencing token: %w", err)
+		}
+		locks = append(locks, RedisLock{
+			EventID: strings.TrimPrefix(keys[i], "idem:event:"), Status: record.Status,
+			PayloadHash: record.Hash, FencingToken: token, TTL: ttls[i].Val(),
+		})
+	}
+	m.recordSuccess()
+	return locks, false, nil
+}
+
+func (m *IdempotencyManager) circuitOpen() bool {
+	m.breaker.Lock()
+	defer m.breaker.Unlock()
+	return time.Now().Before(m.openUntil)
 }
 
 func (m *IdempotencyManager) allowRedis() error {

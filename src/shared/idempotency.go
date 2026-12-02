@@ -1,0 +1,167 @@
+package shared
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type LockStatus string
+
+const (
+	LockAcquired  LockStatus = "acquired"
+	LockDuplicate LockStatus = "duplicate"
+	LockMismatch  LockStatus = "mismatch"
+	LockContended LockStatus = "contended"
+)
+
+type LockResult struct {
+	Status LockStatus
+	Token  int64
+}
+
+type IdempotencyManager struct {
+	client    *redis.Client
+	timeout   time.Duration
+	breaker   sync.Mutex
+	failures  int
+	openUntil time.Time
+}
+
+const completeScript = `
+local value = redis.call("GET", KEYS[1])
+if not value then return 0 end
+local record = cjson.decode(value)
+if tostring(record.token) ~= ARGV[1] then return 0 end
+record.status = "COMPLETED"
+redis.call("SET", KEYS[1], cjson.encode(record), "EX", ARGV[2])
+return 1
+`
+
+func NewIdempotencyManager(address, password string, timeout time.Duration) *IdempotencyManager {
+	return &IdempotencyManager{
+		client: redis.NewClient(&redis.Options{
+			Addr: address, Password: password, DialTimeout: timeout,
+			ReadTimeout: timeout, WriteTimeout: timeout,
+		}),
+		timeout: timeout,
+	}
+}
+
+func (m *IdempotencyManager) Close() error {
+	return m.client.Close()
+}
+
+func (m *IdempotencyManager) Acquire(ctx context.Context, eventID, payloadHash string) (LockResult, error) {
+	if err := m.allowRedis(); err != nil {
+		return LockResult{}, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	token, err := m.client.Incr(opCtx, "idem:fencing_token").Result()
+	if err != nil {
+		m.recordFailure()
+		return LockResult{}, fmt.Errorf("increment redis fencing token: %w", err)
+	}
+	value, err := json.Marshal(map[string]any{
+		"status": "PROCESSING",
+		"hash":   payloadHash,
+		"token":  strconv.FormatInt(token, 10),
+	})
+	if err != nil {
+		return LockResult{}, fmt.Errorf("encode redis lock: %w", err)
+	}
+	key := "idem:event:" + eventID
+	created, err := m.client.SetNX(opCtx, key, value, 30*time.Second).Result()
+	if err != nil {
+		m.recordFailure()
+		return LockResult{}, fmt.Errorf("acquire redis lock: %w", err)
+	}
+	if created {
+		m.recordSuccess()
+		return LockResult{Status: LockAcquired, Token: token}, nil
+	}
+	result, err := m.inspect(opCtx, key, payloadHash)
+	if err != nil {
+		m.recordFailure()
+		return LockResult{}, err
+	}
+	m.recordSuccess()
+	return result, nil
+}
+
+func (m *IdempotencyManager) inspect(ctx context.Context, key, payloadHash string) (LockResult, error) {
+	value, err := m.client.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return LockResult{Status: LockContended}, nil
+	}
+	if err != nil {
+		return LockResult{}, fmt.Errorf("read existing redis lock: %w", err)
+	}
+	var record struct {
+		Status string `json:"status"`
+		Hash   string `json:"hash"`
+		Token  string `json:"token"`
+	}
+	if err := json.Unmarshal(value, &record); err != nil {
+		return LockResult{}, fmt.Errorf("decode existing redis lock: %w", err)
+	}
+	token, err := strconv.ParseInt(record.Token, 10, 64)
+	if err != nil {
+		return LockResult{}, fmt.Errorf("parse existing redis fencing token: %w", err)
+	}
+	if record.Hash != payloadHash {
+		return LockResult{Status: LockMismatch, Token: token}, nil
+	}
+	if record.Status == "COMPLETED" {
+		return LockResult{Status: LockDuplicate, Token: token}, nil
+	}
+	return LockResult{Status: LockContended, Token: token}, nil
+}
+
+func (m *IdempotencyManager) Complete(ctx context.Context, eventID string, token int64) (bool, error) {
+	if err := m.allowRedis(); err != nil {
+		return false, err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	result, err := m.client.Eval(opCtx, completeScript,
+		[]string{"idem:event:" + eventID}, strconv.FormatInt(token, 10), 86400).Int()
+	if err != nil {
+		m.recordFailure()
+		return false, fmt.Errorf("complete redis idempotency state: %w", err)
+	}
+	m.recordSuccess()
+	return result == 1, nil
+}
+
+func (m *IdempotencyManager) allowRedis() error {
+	m.breaker.Lock()
+	defer m.breaker.Unlock()
+	if time.Now().Before(m.openUntil) {
+		return errors.New("redis circuit breaker is open")
+	}
+	return nil
+}
+
+func (m *IdempotencyManager) recordFailure() {
+	m.breaker.Lock()
+	defer m.breaker.Unlock()
+	m.failures++
+	if m.failures >= 3 {
+		m.openUntil = time.Now().Add(time.Second)
+	}
+}
+
+func (m *IdempotencyManager) recordSuccess() {
+	m.breaker.Lock()
+	defer m.breaker.Unlock()
+	m.failures = 0
+	m.openUntil = time.Time{}
+}

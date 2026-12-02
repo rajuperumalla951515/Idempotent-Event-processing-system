@@ -30,6 +30,7 @@ type Server struct {
 	webhookIngestURL string
 	database         *pgxpool.Pool
 	idempotency      *shared.IdempotencyManager
+	kafkaBrokers     []string
 	httpClient       *http.Client
 }
 
@@ -45,6 +46,7 @@ type ServerOptions struct {
 	WebhookIngestURL string
 	Database         *pgxpool.Pool
 	Idempotency      *shared.IdempotencyManager
+	KafkaBrokers     []string
 }
 
 func NewServer(options ServerOptions) *Server {
@@ -53,7 +55,7 @@ func NewServer(options ServerOptions) *Server {
 		registry: options.Registry, logger: options.Logger,
 		adminToken: options.AdminToken, dashboardOrigin: options.DashboardOrigin,
 		prometheusURL: options.PrometheusURL, webhookIngestURL: options.WebhookIngestURL,
-		database: options.Database, idempotency: options.Idempotency,
+		database: options.Database, idempotency: options.Idempotency, kafkaBrokers: options.KafkaBrokers,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 	}
 }
@@ -68,6 +70,14 @@ func (s *Server) Handler() http.Handler {
 	router.POST("/api/demo/trigger", s.adminRequired(), s.triggerDemo)
 	router.POST("/api/demo/redis-toggle", s.adminRequired(), s.toggleRedisOutage)
 	router.GET("/api/metrics-summary", s.adminRequired(), s.metricsSummary)
+	router.GET("/api/console/overview", s.adminRequired(), s.consoleOverview)
+	router.GET("/api/console/events", s.adminRequired(), s.consoleEvents)
+	router.GET("/api/console/orders", s.adminRequired(), s.consoleOrders)
+	router.GET("/api/console/outbox", s.adminRequired(), s.consoleOutbox)
+	router.GET("/api/console/redis-locks", s.adminRequired(), s.consoleRedisLocks)
+	router.POST("/api/console/workbench/preview", s.adminRequired(), s.consoleWorkbenchPreview)
+	router.POST("/api/console/workbench/fire", s.adminRequired(), s.consoleWorkbenchFire)
+	router.POST("/api/console/chaos/redis", s.adminRequired(), s.consoleRedisToggle)
 	return router
 }
 

@@ -143,9 +143,7 @@ services:
     build:
       context: ./dashboard
     environment:
-      API_BASE_URL: http://api:8080
       DEMO_ADMIN_TOKEN: ${DEMO_ADMIN_TOKEN:?Set DEMO_ADMIN_TOKEN in .env}
-      NODE_ENV: production
     ports:
       - "3001:3000"
     depends_on:

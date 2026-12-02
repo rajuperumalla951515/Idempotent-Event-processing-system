@@ -48,7 +48,7 @@ func main() {
 		Secret: config.WebhookSecret, Writer: writer, Metrics: metrics, Registry: registry,
 		Logger: logger, AdminToken: config.DemoAdminToken, DashboardOrigin: config.DashboardOrigin,
 		PrometheusURL: config.PrometheusURL, WebhookIngestURL: config.WebhookIngestURL,
-		Database: pool, Idempotency: idempotency,
+		Database: pool, Idempotency: idempotency, KafkaBrokers: config.KafkaBrokers,
 	}).Handler()
 
 	server := &http.Server{

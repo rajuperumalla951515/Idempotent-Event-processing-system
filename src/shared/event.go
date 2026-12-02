@@ -26,15 +26,24 @@ type Envelope struct {
 }
 
 func CanonicalHash(event PaymentEvent) (string, error) {
+	data, err := CanonicalJSON(event)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func CanonicalJSON(event PaymentEvent) ([]byte, error) {
 	if event.EventID == "" || event.PaymentID == "" || event.Amount <= 0 ||
 		event.Currency == "" || event.Status == "" {
-		return "", errors.New("event_id, payment_id, positive amount, currency, and status are required")
+		return nil, errors.New("event_id, payment_id, positive amount, currency, and status are required")
 	}
 	if utf8.RuneCountInString(event.EventID) > 255 ||
 		utf8.RuneCountInString(event.PaymentID) > 255 ||
 		utf8.RuneCountInString(event.Currency) > 10 ||
 		utf8.RuneCountInString(event.Status) > 32 {
-		return "", errors.New("event_id, payment_id, currency, or status exceeds its maximum length")
+		return nil, errors.New("event_id, payment_id, currency, or status exceeds its maximum length")
 	}
 	canonical := map[string]string{
 		"amount":     strconv.FormatInt(event.Amount, 10),
@@ -45,10 +54,9 @@ func CanonicalHash(event PaymentEvent) (string, error) {
 	}
 	data, err := json.Marshal(canonical)
 	if err != nil {
-		return "", fmt.Errorf("marshal canonical payment fields: %w", err)
+		return nil, fmt.Errorf("marshal canonical payment fields: %w", err)
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	return data, nil
 }
 
 func VerifyHMAC(secret string, body []byte, signature string) bool {
